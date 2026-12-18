@@ -1,0 +1,134 @@
+name: Build My Downloader
+​on:
+push:
+workflow_dispatch:
+​permissions:
+contents: read
+​jobs:
+android:
+runs-on: ubuntu-latest
+timeout-minutes: 35
+​steps:
+- uses: actions/checkout@v4
+​- name: Extract or locate Android project
+id: project
+shell: bash
+run: |
+python3 - <<'PYZIP'
+import os
+import re
+from pathlib import Path
+from tempfile import mkdtemp
+from zipfile import ZipFile, BadZipFile
+​required = ('settings.gradle.kts', 'build.gradle.kts', 'app/build.gradle.kts', 'VERSION')
+​def parse_ver(text: str):
+nums = [int(x) for x in re.findall(r'\d+', text)]
+return tuple(nums[:4]) if nums else (0,)
+​zips = [
+p for p in sorted(Path('.').rglob('*'))
+if p.is_file() and p.suffix.lower() == '.zip'
+and '.git' not in p.parts and '.gradle' not in p.parts
+]
+​valid_zips = []
+for zp in zips:
+try:
+with ZipFile(zp) as z:
+names = {m.filename.rstrip('/') for m in z.infolist()}
+top_dirs = {n.split('/', 1)[0] for n in names if '/' in n}
+prefixes = [''] + [f'{d}/' for d in sorted(top_dirs)]
+matched_prefix = None
+for pref in prefixes:
+if all((pref + f) in names for f in required):
+matched_prefix = pref
+break
+if matched_prefix is not None:
+ver_raw = z.read(matched_prefix + 'VERSION').decode('utf-8', errors='replace').strip()
+valid_zips.append((parse_ver(ver_raw), zp.name, zp, ver_raw))
+except BadZipFile:
+print(f'Skipping invalid zip: {zp}')
+​if valid_zips:
+valid_zips.sort(key=lambda item: (item[0], item[1]))
+if len(valid_zips) > 1:
+print('Multiple source ZIPs found; selecting highest version:')
+for _, name, zp, ver_raw in valid_zips:
+print(f' - {zp} (VERSION={ver_raw})')
+_, _, archive_rel, ver_raw = valid_zips[-1]
+archive = archive_rel.resolve()
+print(f'Using source ZIP: {archive_rel} (VERSION={ver_raw})')
+​dest = Path(mkdtemp(prefix='mydownloader-src-', dir=os.environ['RUNNER_TEMP']))
+with ZipFile(archive) as z:
+for member in z.infolist():
+target = (dest / member.filename).resolve()
+if not target.is_relative_to(dest):
+raise SystemExit(f'Unsafe ZIP entry: {member.filename!r}')
+z.extractall(dest)
+​candidates = [dest, *(p for p in dest.iterdir() if p.is_dir())]
+roots = [p for p in candidates if all((p / f).is_file() for f in required)]
+if len(roots) != 1:
+raise SystemExit('Selected ZIP must contain one complete Android project.')
+​with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+print(f'dir={roots[0]}', file=output)
+print(f'archive={archive}', file=output)
+raise SystemExit(0)
+​candidates = [Path('.').resolve(), *(p.resolve() for p in Path('.').iterdir() if p.is_dir() and not p.name.startswith('.'))]
+roots = [p for p in candidates if all((p / f).is_file() for f in required)]
+if len(roots) == 1:
+print(f'Using extracted project directory: {roots[0]}')
+with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+print(f'dir={roots[0]}', file=output)
+print('archive=', file=output)
+raise SystemExit(0)
+​found_files = [str(p) for p in sorted(Path('.').rglob('*')) if '.git' not in p.parts][:50]
+print('Files currently in repository:', found_files)
+raise SystemExit('No valid My Downloader source ZIP (or extracted project) found in the repository.')
+PYZIP
+​- uses: actions/setup-java@v4
+with:
+distribution: temurin
+java-version: '17'
+​- name: Set up Android SDK
+uses: android-actions/setup-android@v4
+with:
+packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+​- uses: gradle/actions/setup-gradle@v4
+with:
+gradle-version: '8.9'
+​- name: Build release APK (R8) and package source
+working-directory: {{ steps.project.outputs.dir }}
+env:
+SOURCE_ZIP: ${{ steps.project.outputs.archive }}
+shell: bash
+run: |
+version=$(tr -d '\r\n' < VERSION)
+id="{GITHUB_RUN_ID}_{GITHUB_RUN_ATTEMPT}"
+name="My Downloader-v{version}-b${id}"
+out="RUNNER_TEMP/mydownloader-out"
+mkdir -p "$out"
+gradle --no-daemon -PbuildId="$id" :app:assembleRelease
+shopt -s nullglob
+apks=(app/build/outputs/apk/release/*.apk)
+if (( ${#apks[@]} == 0 )); then
+echo '::error::No release APK produced by Gradle.'
+exit 1
+fi
+for apk in "${apks[@]}"; do
+base_apk=$(basename "$apk" .apk)
+suffix=${base_apk#app}
+suffix=${suffix%-release-unsigned}
+suffix={suffix%-release}
+if [[ -z "$suffix" ]]; then suffix='-arm64-v8a-release'; fi
+cp "apk" "$out/${name}{suffix}.apk"
+done
+if [[ -n "$SOURCE_ZIP" && -f "$SOURCE_ZIP" ]]; then
+cp "$SOURCE_ZIP" "out/{name}-source.zip"
+else
+git -C "GITHUB_WORKSPACE" archive --format=zip --output="$out/${name}-source.zip" HEAD
+fi
+(cd "$out" && sha256sum *.apk "${name}-source.zip" > "{name}.sha256")
+ls -lh "$out"
+​- uses: actions/upload-artifact@v4
+with:
+name: MyDownloader-{{ github.run_id }}-{{ github.run_attempt }}
+path: ${{ runner.temp }}/mydownloader-out/*
+if-no-files-found: error
+retention-days: 30
